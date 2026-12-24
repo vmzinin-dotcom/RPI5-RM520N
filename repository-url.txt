@@ -1,0 +1,1 @@
+https://raw.githubusercontent.com/vmzinin-dotcom/RPI5-RM520N/refs/tags/pi5-feed-51642021785-1/packages.adb
