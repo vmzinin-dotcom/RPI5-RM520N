@@ -1,0 +1,2061 @@
+# v2.0.5: hardware-confirmed GLAP MSI fix, preserve RTL8852BE DMA overlay and MWAN3 policy.
+# MWAN3 build repair: verified archive SHA256 and OpenWrt build dependency name.
+# MWAN3 R7: native nftables v3.6.12-1; wired WAN first, metric 10; cellular fallback.
+# v2.0.5: hardware-confirmed RTL8852BE radio detection using Pi 5 32-bit PCIe DMA overlay.
+# v2.0.5: dedicated persistent B4 and ttyd TLS certificates, separate from LuCI.
+# v2.0.5: GLAP boot fallback starts a missing QModem dial instance; leaves existing connections alone.
+# Raspberry Pi 5: RM520N-GLAP (PCIe), upstream QModem-next, B4, DoH.
+name: Raspberry Pi 5 RM520N-GLAP v2.0.5 + APK repository
+'on':
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-pi5-glap-v2.0.5.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Prepare hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # These are preinstalled SDKs on the disposable GitHub-hosted runner.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget curl ccache zstd patch subversion libelf-dev
+          df -h
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v25.12.6 https://github.com/openwrt/openwrt.git openwrt
+          cd openwrt
+          # Pin OpenWrt feeds and untouched upstream QModem.
+          cat > feeds.conf <<'FEED_LIST'
+          src-git packages https://git.openwrt.org/feed/packages.git^093d551675b1119a06ef224d419905e8d6b2af1a
+          src-git luci https://git.openwrt.org/project/luci.git^75a306df84a020c57a631ef5b4c02ace56d93387
+          src-git routing https://git.openwrt.org/feed/routing.git^48c808034414a2112cf9d5261a20a320e8d0d170
+          src-git telephony https://git.openwrt.org/feed/telephony.git^2618106d5846a4a542fdf5809f0d3ed228ce439b
+          src-git video https://github.com/openwrt/video.git^094bf58da6682f895255a35a84349a79dab4bf95
+          src-git-full qmodem https://github.com/FUjr/QModem.git^cf4185da37e4b4c55d91508b359baaccb0ed8a86
+          FEED_LIST
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          test "$(git -C feeds/qmodem rev-parse HEAD)" = cf4185da37e4b4c55d91508b359baaccb0ed8a86
+          test -z "$(git -C feeds/qmodem status --porcelain)"
+          # Enable PCIe at standard speed; retain 32-bit DMA and use RC MSI (GLAP hardware-confirmed).
+          cat >> target/linux/bcm27xx/image/config.txt <<'PCIE'
+          
+          [pi5]
+          dtparam=pciex1
+          dtoverlay=pcie-32bit-dma-pi5
+          dtoverlay=pciex1-compat-pi5,no-mip
+          [all]
+          PCIE
+          # Separate DNS readiness guard and fixed-version B4 binary package.
+          mkdir -p package/local
+          # Proton2025 pinned to its upstream v1.4.6 release commit.
+          git clone --depth 1 --branch v1.4.6 https://github.com/ChesterGoodiny/luci-theme-proton2025.git package/local/luci-theme-proton2025
+          test "$(git -C package/local/luci-theme-proton2025 rev-parse HEAD)" = 96dd26b931a1fe9a7c07e8e925c6caf2170a289f
+          # Fix mixed MiB/GiB display without changing networking.
+          python3 - <<'PROTON_DISK_FIX'
+          from pathlib import Path
+          import re
+          p = Path("package/local/luci-theme-proton2025/htdocs/luci-static/proton2025/js/package-manager-header.js")
+          s = p.read_text()
+          replacement = r'''  function updateDisk(pill, label, pct, src) {
+              const title = (src || pill).title || "";
+              if (title) pill.title = title;
+          
+              // LuCI already supplies used, total and free, in independently chosen units.
+              const sizes = Array.from(title.matchAll(/(\d+(?:[.,]\d+)?)\s*((?:[KMGTPE]i?B|B))(?![A-Za-z])/gi));
+              const bytes = function (entry) {
+                const unit = entry[2].toUpperCase();
+                const p = unit === "B" ? 0 : "KMGTPE".indexOf(unit[0]) + 1;
+                return Number(entry[1].replace(",", ".")) * Math.pow(unit.includes("I") ? 1024 : 1000, p);
+              };
+              let percent = null;
+              label.textContent = "";
+              if (sizes.length === 3 && bytes(sizes[1]) > 0 &&
+                  bytes(sizes[2]) <= bytes(sizes[1]) * 1.005) {
+                const free = sizes[2];
+                const b = document.createElement("b");
+                b.textContent = free[1] + " " + free[2];
+                label.appendChild(b);
+                label.appendChild(document.createTextNode(" " + (tr("free") || "free")));
+                percent = Math.max(0, Math.min(100, Math.round(100 * bytes(free) / bytes(sizes[1]))));
+              } else {
+                label.textContent = "\u2014";
+              }
+              pct.textContent = percent === null ? "\u2014" : percent + "%";
+              const ring = pill.querySelector(".pk-ring-val");
+              if (ring) ring.style.strokeDashoffset = String(97.4 * (1 - (percent || 0) / 100));
+            }'''
+          s, n = re.subn(r'(?ms)^  function updateDisk\(pill, label, pct, src\) \{.*?^  \}', lambda _: replacement, s)
+          assert n == 1, "Unexpected Proton disk widget source"
+          p.write_text(s)
+          p.with_name("package-manager-header-diskfix2.js").write_text(s)
+          h = Path("package/local/luci-theme-proton2025/ucode/template/themes/proton2025/header.ut")
+          t = h.read_text()
+          assert t.count("/js/package-manager-header.js") == 1, "Unexpected Proton header script reference"
+          h.write_text(t.replace("/js/package-manager-header.js", "/js/package-manager-header-diskfix2.js"))
+          PROTON_DISK_FIX
+          sed -i 's/^PROTON_RELEASE?=1$/PROTON_RELEASE?=3/' package/local/luci-theme-proton2025/Makefile
+          grep -Fxq 'PROTON_RELEASE?=3' package/local/luci-theme-proton2025/Makefile
+          base64 -d <<'PI5_ARCHIVE' | tar -xz -C package/local
+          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
+          PI5_ARCHIVE
+          cat > package/local/b4/files/b4-https-prepare <<'B4_HTTPS_PREPARE'
+          #!/bin/sh
+          # Native B4 HTTPS. Preserve existing configuration and packet-processing sets.
+          set -eu
+          umask 077
+          cfg=/etc/b4/b4.json
+          mkdir -p /etc/b4
+          work=$(mktemp -d /etc/b4/.https.XXXXXX)
+          trap 'rm -rf "$work"' EXIT
+          fail() { logger -t b4-https "$*"; echo "B4 HTTPS: $*" >&2; exit 1; }
+          lan=$(ip -4 addr show dev br-lan 2>/dev/null | awk '$1=="inet" {sub(/\/.*/, "", $2);print $2;exit}')
+          [ -n "$lan" ] || lan=$(uci -q get network.lan.ipaddr | awk '{sub(/\/.*/, "", $1);print $1;exit}')
+          [ -n "$lan" ] || lan=192.168.1.1
+          valid_pair() {
+           [ -s "$1" ] && [ -s "$2" ] &&
+           grep -q '^-----BEGIN CERTIFICATE-----$' "$1" &&
+           grep -q '^-----BEGIN .*PRIVATE KEY-----$' "$2" &&
+           ! grep -Eq 'BEGIN ENCRYPTED PRIVATE KEY|Proc-Type: 4,ENCRYPTED' "$2" &&
+           openssl x509 -in "$1" -noout -checkend 0 >/dev/null 2>&1 &&
+           openssl pkey -in "$2" -passin pass: -noout >/dev/null 2>&1 &&
+           [ "$(openssl x509 -in "$1" -pubkey -noout)" = "$(openssl pkey -in "$2" -passin pass: -pubout)" ] &&
+           openssl verify -no_check_time -CAfile "$1" -verify_ip "$lan" "$1" >/dev/null 2>&1
+          }
+          if [ -e "$cfg" ]; then
+           jq -e 'type=="object" and ((.system // {})|type=="object") and ((.system.web_server // {})|type=="object")' "$cfg" >/dev/null || fail "Invalid B4 JSON; unchanged"
+           cp -p "$cfg" "$work/input.json"
+          else
+           printf '%s\n' '{"version":52,"system":{"web_server":{"port":7000,"bind_address":"0.0.0.0","expose":false}},"sets":[]}' > "$work/input.json"
+          fi
+          # B4 always uses its own device-local certificate and private key.
+          cert=/etc/b4/https/b4.crt
+          key=/etc/b4/https/b4.key
+          distinct_key() {
+           local own other p
+           own=$(openssl x509 -in "$1" -pubkey -noout 2>/dev/null) || return 1
+           for p in /etc/router-https/router.crt /etc/router-https/ttyd.crt "$(uci -q get uhttpd.main.cert || true)" "$(uci -q get 'ttyd.@ttyd[0].ssl_cert' || true)"; do
+            [ -n "$p" ] && [ -s "$p" ] || continue
+            other=$(openssl x509 -in "$p" -pubkey -noout 2>/dev/null) || continue
+            [ "$own" != "$other" ] || return 1
+           done
+           return 0
+          }
+          if ! valid_pair "$cert" "$key" || ! distinct_key "$cert"; then
+            host=$(uci -q get system.@system[0].hostname || true)
+            case "$host" in ''|*[!A-Za-z0-9.-]*) host=OpenWrt;; esac
+            sans="IP:$lan,IP:127.0.0.1,DNS:localhost,DNS:openwrt.lan,DNS:$host"
+            [ "$lan" = 192.168.1.1 ] || sans="$sans,IP:192.168.1.1"
+            case "$host" in *.*) ;; *) sans="$sans,DNS:$host.lan";; esac
+            openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -subj "/CN=b4.$host" \
+             -addext "subjectAltName=$sans" -addext 'extendedKeyUsage=serverAuth' \
+             -addext 'basicConstraints=critical,CA:FALSE' -keyout "$work/router.key" -out "$work/router.crt" >/dev/null 2>&1 || fail 'Certificate generation failed'
+            valid_pair "$work/router.crt" "$work/router.key" || fail 'Generated PEM pair invalid'
+            mkdir -p /etc/b4/https
+            chmod 700 /etc/b4/https
+            chmod 600 "$work/router.key"
+            chmod 644 "$work/router.crt"
+            mv "$work/router.key" "$key"
+            mv "$work/router.crt" "$cert"
+           fi
+          valid_pair "$cert" "$key" && distinct_key "$cert" || fail 'Dedicated B4 TLS pair cannot be loaded'
+          # Explicit listener defaults when missing; do not overwrite configured port/bind.
+          jq -e --arg cert "$cert" --arg key "$key" '
+           .system.web_server.tls_cert=$cert |
+           .system.web_server.tls_key=$key |
+           .system.web_server.port=(.system.web_server.port // 7000) |
+           .system.web_server.bind_address=(.system.web_server.bind_address // "0.0.0.0")
+          ' "$work/input.json" > "$work/fixed.json" || fail 'Unable to set TLS fields'
+          chmod 600 "$work/fixed.json"
+          if [ ! -e "$cfg" ] || ! cmp -s "$cfg" "$work/fixed.json"; then
+           if [ -e "$cfg" ] && [ ! -e /etc/b4/b4.json.before-https ]; then cp -p "$cfg" /etc/b4/b4.json.before-https; chmod 600 /etc/b4/b4.json.before-https; fi
+           mv "$work/fixed.json" "$cfg"
+          fi
+          logger -t b4-https 'B4 TLS paths and PEM pair verified; starting native B4 TLS'
+          B4_HTTPS_PREPARE
+          cat > package/local/b4/files/b4-https-start <<'B4_HTTPS_START'
+          #!/bin/sh
+          # Wrapper is used by procd, including respawns.
+          # B4 must not start with missing/unusable TLS material.
+          /usr/libexec/b4-https-prepare || exit 1
+          exec /usr/bin/b4 --config /etc/b4/b4.json
+          B4_HTTPS_START
+          cat > package/local/b4/files/b4-https-check <<'B4_HTTPS_CHECK'
+          #!/bin/sh
+          # Check the actual B4 TCP endpoint, including certificate identity.
+          set -eu
+          cfg=/etc/b4/b4.json
+          lan=$(ip -4 addr show dev br-lan 2>/dev/null | awk '$1=="inet" {sub(/\/.*/, "", $2);print $2;exit}')
+          [ -n "$lan" ] || lan=$(uci -q get network.lan.ipaddr | awk '{sub(/\/.*/, "", $1);print $1;exit}')
+          [ -n "$lan" ] || lan=192.168.1.1
+          port=$(jq -er '.system.web_server.port | select(type=="number" and floor==. and .>=1 and .<=65535)' "$cfg") || exit 1
+          cert=$(jq -er '.system.web_server.tls_cert | select(type=="string" and length>0)' "$cfg") || exit 1
+          case "$port" in 22|53|80|443|7681) echo 'B4 port conflicts with another router service' >&2; exit 1;; esac
+          # Curl performs TLS handshake, certificate and hostname verification, and
+          # request/response validation, with its own deadlines. No BusyBox timeout needed.
+          log=$(mktemp /tmp/b4-https-check.XXXXXX)
+          trap 'rm -f "$log"' EXIT
+          for i in $(seq 1 "${1:-20}"); do
+           if code=$(curl --noproxy '*' --cacert "$cert" --connect-timeout 2 --max-time 4 -sS -o /dev/null -w '%{http_code}' "https://$lan:$port/" 2>"$log"); then
+            case "$code" in 2??|3??|401|403) logger -t b4-https "HTTPS verified on $lan:$port (HTTP $code)"; echo "SUCCESS: B4 HTTPS verified at https://$lan:$port/"; exit 0;; esac
+           fi
+           sleep 1
+          done
+          logger -t b4-https "B4 HTTPS NOT verified on $lan:$port; inspect service logs"
+          echo "ERROR: B4 did not respond over verified HTTPS on $lan:$port" >&2
+          cat "$log" >&2
+          logread 2>/dev/null | grep -Ei 'b4.*(TLS|Web server|listen|config|address already in use)' | tail -15 >&2 || true
+          exit 1
+          B4_HTTPS_CHECK
+          cat > package/local/b4/files/b4.init <<'B4_INIT_V183'
+          #!/bin/sh /etc/rc.common
+          # B4 service, enabled by default with an empty set list.
+          START=99
+          STOP=10
+          USE_PROCD=1
+          B4_INIT_GEN=5
+          PROG=/usr/libexec/b4-https-start
+          CONFIG=/etc/b4/b4.json
+          start_service() {
+              mkdir -p /etc/b4 || return 1
+              procd_open_instance
+              procd_set_param command "$PROG"
+              procd_set_param respawn 3600 5 5
+              procd_set_param stdout 1
+              procd_set_param stderr 1
+              procd_set_param term_timeout 20
+              procd_close_instance
+          }
+          service_triggers() {
+              procd_add_reload_trigger b4
+          }
+          
+          # At boot verify the listener itself. Do not restart modems or network.
+          service_started() {
+              ( /usr/libexec/b4-https-check 12 >/dev/null 2>&1 || logger -t b4-https 'HTTPS listener check failed; run B4 HTTPS repair' ) </dev/null >/dev/null 2>&1 &
+          }
+          B4_INIT_V183
+          chmod 755 package/local/b4/files/b4-https-prepare package/local/b4/files/b4-https-start package/local/b4/files/b4-https-check package/local/b4/files/b4.init
+          python3 - <<'B4_PACKAGE'
+          from pathlib import Path
+          p=Path('package/local/b4/Makefile')
+          s=p.read_text()
+          def replace(old,new):
+              global s
+              assert s.count(old)==1,old
+              s=s.replace(old,new)
+          replace('PKG_RELEASE:=1','PKG_RELEASE:=5')
+          replace('+ca-bundle +curl +jq','+ca-bundle +curl +jq +openssl-util')
+          replace('$(1)/usr/bin $(1)/etc/init.d','$(1)/usr/bin $(1)/usr/libexec $(1)/etc/init.d')
+          line='\t$(INSTALL_BIN) ./files/b4.init $(1)/etc/init.d/b4'
+          replace(line,line+'\n\t$(INSTALL_BIN) ./files/b4-https-prepare $(1)/usr/libexec/b4-https-prepare\n\t$(INSTALL_BIN) ./files/b4-https-start $(1)/usr/libexec/b4-https-start\n\t$(INSTALL_BIN) ./files/b4-https-check $(1)/usr/libexec/b4-https-check')
+          p.write_text(s)
+          B4_PACKAGE
+          cat > package/local/b4/files/b4-defaults <<'B4_DEFAULTS'
+          #!/bin/sh
+          # Always enable B4 in this HTTPS-enabled image. The wrapper also checks TLS before every start.
+          # This defaults script runs after the shared LuCI certificate is created.
+          /usr/libexec/b4-https-prepare || exit 1
+          /etc/init.d/b4 enable || exit 1
+          exit 0
+          B4_DEFAULTS
+          sh -n package/local/b4/files/b4-https-prepare
+          sh -n package/local/b4/files/b4-https-check
+          sh -n package/local/b4/files/b4-https-start
+          sh -n package/local/b4/files/b4-defaults
+          sh -n package/local/b4/files/b4.init
+          # Exercise the exact packaged wrapper and certificate preparation before the long compile.
+          python3 - <<'B4_HTTPS_TEST'
+          from pathlib import Path
+          import os, tempfile, subprocess, json, ssl, threading, http.server, re
+          source=Path('package/local/b4/files').resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+           r=Path(tmp); (r/'bin').mkdir(); (r/'etc/b4').mkdir(parents=True)
+           def f(path,s):
+            p=r/path;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(s);p.chmod(0o755);return p
+           f('bin/ip','#!/bin/sh\necho "    inet 127.0.0.1/8"\n')
+           f('bin/uci','#!/bin/sh\nexit 1\n')
+           f('bin/logger','#!/bin/sh\nexit 0\n')
+           f('bin/logread','#!/bin/sh\nexit 0\n')
+           env=dict(os.environ,PATH=str(r/'bin')+':'+os.environ['PATH'])
+           def rewrite(name):
+            return f(name,re.sub(r'/etc/(b4|router-https)',lambda m:tmp+m[0],(source/name).read_text()))
+           prep=rewrite('b4-https-prepare'); check=rewrite('b4-https-check')
+           cfg=r/'etc/b4/b4.json'
+           srv=http.server.HTTPServer(('127.0.0.1',0),http.server.SimpleHTTPRequestHandler)
+           cfg.write_text(json.dumps({'version':52,'system':{'web_server':{'port':srv.server_port,'bind_address':'127.0.0.1'}},'sets':[{'name':'retain'}]}))
+           subprocess.run(['sh',str(prep)],env=env,check=True)
+           data=json.loads(cfg.read_text());w=data['system']['web_server']
+           assert data['sets']==[{'name':'retain'}] and w['port']==srv.server_port
+           assert Path(w['tls_cert']).exists()
+           c=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);c.load_cert_chain(w['tls_cert'],w['tls_key']);srv.socket=c.wrap_socket(srv.socket,server_side=True)
+           t=threading.Thread(target=srv.serve_forever,daemon=True);t.start()
+           subprocess.run(['sh',str(check),'1'],env=env,check=True)
+           srv.shutdown();srv.server_close()
+           srv=http.server.HTTPServer(('127.0.0.1',w['port']),http.server.SimpleHTTPRequestHandler)
+           t=threading.Thread(target=srv.serve_forever,daemon=True);t.start()
+           p=subprocess.run(['sh',str(check),'1'],env=env,capture_output=True,text=True)
+           assert p.returncode!=0 and 'did not respond' in p.stderr,p
+           srv.shutdown();srv.server_close()
+           print('PASS: native PEM config, actual HTTPS accepts certificate, plaintext rejected')
+          B4_HTTPS_TEST
+          patch -p1 <<'DOH_READY_PATCH'
+          --- a/feeds/packages/net/https-dns-proxy/files/etc/init.d/https-dns-proxy
+          +++ b/feeds/packages/net/https-dns-proxy/files/etc/init.d/https-dns-proxy
+          @@ -11,9 +11,10 @@
+           
+           if type extra_command 1>/dev/null 2>&1; then
+           	extra_command 'version' 'Show version information'
+          +	extra_command 'pi5_dns_policy' 'Apply readiness-controlled DNS policy'
+           else
+           # shellcheck disable=SC2034
+          -	EXTRA_COMMANDS='version'
+          +	EXTRA_COMMANDS='version pi5_dns_policy'
+           fi
+           
+           readonly PKG_VERSION='dev-test'
+          @@ -49,6 +50,7 @@
+           canary_domains_icloud=
+           canary_domains_mozilla=
+           dnsmasq_config_update=
+          +pi5_doh_fallback=
+           force_dns=
+           force_dns_port=
+           notrack_dns=
+          @@ -247,7 +249,24 @@
+           	[ "$force_ip_family" = 'ipv4' ] && xappend '-4'
+           }
+           
+          +# No stale DoH-only DNS configuration before the proxy actually answers.
+          +usb_waiting_for_doh() {
+          +	[ "$pi5_doh_fallback" = 1 ] && [ ! -f /tmp/pi5-doh-ready ]
+          +}
+          +
+          +pi5_dns_policy() {
+          +	load_package_config
+          +	[ "$pi5_doh_fallback" = 1 ] || return 0
+          +	dhcp_backup 'create'
+          +	if uci_changes 'dhcp'; then
+          +		uci_commit 'dhcp' && dnsmasq_restart || return 1
+          +	fi
+          +	return 0
+          +}
+          +
+           boot() {
+          +	rm -f /tmp/pi5-doh-ready
+          +	pi5_dns_policy
+           	rc_procd start_service 'on_boot' && service_started 'on_boot'
+           }
+           
+          @@ -264,6 +283,7 @@
+           	config_get_bool global_force_http3     'config' 'force_http3' '0'
+           	config_get global_force_ip_family      'config' 'force_ip_family' 'auto'
+           	config_get dnsmasq_config_update       'config' 'dnsmasq_config_update' '*'
+          +	config_get_bool pi5_doh_fallback 'config' 'pi5_doh_fallback' '0'
+           	config_get force_dns_port              'config' 'force_dns_port' '53 853'
+           	config_get force_dns_src_interface     'config' 'force_dns_src_interface' 'lan'
+           	config_get global_listen_addr          'config' 'listen_addr' '127.0.0.1'
+          @@ -434,6 +454,7 @@
+           }
+           
+           stop_service() {
+          +	rm -f /tmp/pi5-doh-ready
+           	local param="$1"
+           	local canaryDomains
+           	local _error=
+          @@ -465,6 +486,10 @@
+           			wan6="${wan6:-wan6}"
+           		fi
+           		output "Setting trigger${wan6:+s} for $wan ${wan6:+${wan6} }"
+          +		# QModem names its own connections dynamically. Refresh on any interface-up.
+          +		if [ "$(uci -q get https-dns-proxy.config.pi5_doh_fallback)" = 1 ]; then
+          +			procd_add_raw_trigger "interface.*.up" 5000 "/etc/init.d/${packageName}" reload 'on_interface_up'
+          +		fi
+           		for i in $wan $wan6; do
+           			procd_add_interface_trigger "interface.*" "$i" "/etc/init.d/${packageName}" reload 'on_interface_trigger' && output_ok || output_fail
+           		done
+          @@ -503,7 +528,9 @@
+           				0.0.0.0|::ffff:0.0.0.0) address='127.0.0.1';;
+           				::) address='::1';;
+           			esac
+          -			uci_add_list_if_new 'dhcp' "$cfg" 'server' "${address}#${port}"
+          +			if ! usb_waiting_for_doh; then
+          +				uci_add_list_if_new 'dhcp' "$cfg" 'server' "${address}#${port}"
+          +			fi
+           			uci_add_list_if_new 'dhcp' "$cfg" 'doh_server' "${address}#${port}"
+           		;;
+           		remove)
+          @@ -530,6 +557,10 @@
+           			else
+           				uci_set 'dhcp' "$cfg" 'doh_backup_noresolv' "$(uci_get 'dhcp' "$cfg" noresolv)"
+           			fi
+          +		fi
+          +		if usb_waiting_for_doh; then
+          +			uci_set 'dhcp' "$cfg" 'noresolv' 0
+          +		else
+           			uci_set 'dhcp' "$cfg" 'noresolv' 1
+           		fi
+           		if [ -z "$(uci_get 'dhcp' "$cfg" 'doh_backup_server')" ]; then
+          @@ -538,10 +569,30 @@
+           			fi
+           			for i in $(uci_get 'dhcp' "$cfg" 'server'); do
+           				uci_add_list 'dhcp' "$cfg" 'doh_backup_server' "$i"
+          -				if [ "$i" = "$(echo "$i" | tr -d /\#)" ]; then
+          +				if ! usb_waiting_for_doh && [ "$i" = "$(echo "$i" | tr -d /\#)" ]; then
+           					uci_remove_list 'dhcp' "$cfg" 'server' "$i"
+           				fi
+           			done
+          +		fi
+          +		if [ "$pi5_doh_fallback" = 1 ]; then
+          +			if usb_waiting_for_doh; then
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_server'); do
+          +					uci_remove_list 'dhcp' "$cfg" 'server' "$i"
+          +				done
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_backup_server'); do
+          +					case "$i" in *#*) continue;; esac
+          +					uci_add_list_if_new 'dhcp' "$cfg" 'server' "$i"
+          +				done
+          +			else
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_backup_server'); do
+          +					if [ "$i" = "$(echo "$i" | tr -d /\#)" ]; then
+          +						uci_remove_list 'dhcp' "$cfg" 'server' "$i"
+          +					fi
+          +				done
+          +				for i in $(uci_get 'dhcp' "$cfg" 'doh_server'); do
+          +					uci_add_list_if_new 'dhcp' "$cfg" 'server' "$i"
+          +				done
+          +			fi
+           		fi
+           		return 0
+           	}
+          DOH_READY_PATCH
+          sed -i 's/^PKG_RELEASE:=1$/PKG_RELEASE:=2/' feeds/packages/net/https-dns-proxy/Makefile
+          grep -Fxq 'PKG_RELEASE:=2' feeds/packages/net/https-dns-proxy/Makefile
+          sh -n feeds/packages/net/https-dns-proxy/files/etc/init.d/https-dns-proxy
+          sh -n package/local/pi5-doh-guard/files/usr/libexec/pi5-doh-guard
+          sh -n package/local/pi5-doh-guard/files/etc/uci-defaults/99-pi5-doh
+          mkdir -p package/local/pi5-doh-guard/files/usr/share/operator-clock
+          date -u +%s > package/local/pi5-doh-guard/files/usr/share/operator-clock/build-time
+          for f in usr/libexec/operator-clock usr/libexec/operator-clock-poll etc/hotplug.d/ntp/90-operator-clock etc/init.d/pi5-doh-guard; do
+            sh -n "package/local/pi5-doh-guard/files/$f"
+          done
+          # A new feed URL and key for every build attempt. Never overwrite an older feed.
+          FEED_TAG="pi5-feed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          FEED_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/tags/${FEED_TAG}/packages.adb"
+          sed -i "s|%U/targets/%S/packages/packages.adb|$FEED_URL|" include/feeds.mk
+          grep -Fq "$FEED_URL" include/feeds.mk
+          # QModem is a third-party feed, already in our signed per-build APK repository.
+          python3 - <<'QMODEM_FEED'
+          from pathlib import Path
+          p = Path("include/feeds.mk")
+          s = p.read_text()
+          start = s.index("define FeedSourcesAppendAPK")
+          end = s.index("endef", start)
+          old = "$(foreach feed,$(FEEDS_AVAILABLE),"
+          new = "$(foreach feed,$(filter-out qmodem,$(FEEDS_AVAILABLE)),"
+          section = s[start:end]
+          assert section.count(old) == 1
+          p.write_text(s[:start] + section.replace(old,new) + s[end:])
+          QMODEM_FEED
+          # Distinct trust key for each build, independent of saved configuration.
+          python3 - "$FEED_TAG" <<'PYTHON'
+          import pathlib,sys
+          p=pathlib.Path("package/base-files/Makefile")
+          s=p.read_text()
+          old="$(CP) $(BUILD_KEY_APK_PUB) $(1)/etc/apk/keys/"
+          new="$(INSTALL_DATA) $(BUILD_KEY_APK_PUB) $(1)/etc/apk/keys/" + sys.argv[1] + ".pem"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new))
+          PYTHON
+          # Migrate even a retained distfeeds.list on sysupgrade. Other feeds unchanged.
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/98-pi5-package-feed <<'FEEDS'
+          #!/bin/sh
+          file=/etc/apk/repositories.d/distfeeds.list
+          [ -f "$file" ] || exit 1
+          tmp="$file.pi5-new"
+          awk '!/\/qmodem\/packages\.adb/ && !/downloads\.openwrt\.org\/.*\/targets\/bcm27xx\/bcm2712\/(packages|kmods\/[^\/]+)\/packages\.adb/ && !/raw\.githubusercontent\.com\/[^\/]+\/[^\/]+\/refs\/tags\/pi5-feed-[0-9]+-[0-9]+\/packages\.adb/' "$file" > "$tmp" || exit 1
+          FEEDS
+          printf "printf '%%s\\\\n' '%s' >> \"\$tmp\" || exit 1\nmv \"\$tmp\" \"\$file\" || exit 1\nexit 0\n" "$FEED_URL" >> files/etc/uci-defaults/98-pi5-package-feed
+          chmod 755 files/etc/uci-defaults/98-pi5-package-feed
+
+          python3 - <<'MENU_PY'
+          import json
+          from pathlib import Path
+          p=Path('feeds/qmodem/luci/luci-app-qmodem-next/root/usr/share/luci/menu.d/luci-app-qmodem-next.json')
+          menu=json.loads(p.read_text())
+          menu['admin/modem']['title']='Мобильный интернет'
+          menu['admin/modem/qmodem']['title']='Расширенные настройки'
+          menu['admin/modem/qmodem']['order']=10
+          p.write_text(json.dumps(menu,ensure_ascii=False,indent=2)+'\n')
+          MENU_PY
+          mkdir -p files
+          base64 -d <<'PI5_UI' | tar -xz -C files
+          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
+          D48hVNwAGAEA
+          PI5_UI
+
+          for f in files/usr/libexec/rpcd/cellular_pi5 files/etc/uci-defaults/97-pi5-glap files/etc/uci-defaults/98-pi5-web-https files/usr/libexec/router-web-login files/usr/libexec/rpcd/router_web; do
+            sh -n "$f"
+          done
+          sh -n package/local/pi5-doh-guard/files/usr/libexec/glap-common
+          # Native nftables MWAN3: same release as the hardware-confirmed R6 APKs.
+          # Replace ONLY the legacy packages in the already-pinned OpenWrt feeds.
+          rm -rf feeds/packages/net/mwan3 feeds/luci/applications/luci-app-mwan3
+          mkdir -p feeds/packages/net feeds/luci/applications package/feeds/packages package/feeds/luci
+          git clone --depth 1 --branch v3.6.12-1 https://github.com/dl12345/mwan3.git feeds/packages/net/mwan3
+          git clone --depth 1 --branch v3.6.12-1 https://github.com/dl12345/luci-app-mwan3.git feeds/luci/applications/luci-app-mwan3
+          test "$(git -C feeds/packages/net/mwan3 rev-parse HEAD)" = cdd4fc56f4de9ccf56d40d6dc04a5b6a4e5a0ae6
+          test "$(git -C feeds/luci/applications/luci-app-mwan3 rev-parse HEAD)" = 1e8513a69cff32da3dd82c342151cdb4a991c2b7
+          grep -Fxq 'PKG_VERSION:=3.6.12' feeds/packages/net/mwan3/Makefile
+          # OpenWrt 25.12 names the build package libnetfilter-conntrack (not libnetfilter_conntrack).
+          test -f package/libs/libnetfilter-conntrack/Makefile
+          grep -Fxq 'PKG_BUILD_DEPENDS:=libnetfilter_conntrack libmnl' feeds/packages/net/mwan3/Makefile
+          sed -i 's/^PKG_BUILD_DEPENDS:=libnetfilter_conntrack libmnl$/PKG_BUILD_DEPENDS:=libnetfilter-conntrack libmnl/' feeds/packages/net/mwan3/Makefile
+          grep -Fxq 'PKG_BUILD_DEPENDS:=libnetfilter-conntrack libmnl' feeds/packages/net/mwan3/Makefile
+          grep -Fxq 'PKG_SRC_SUFFIX:=3.6.12' feeds/luci/applications/luci-app-mwan3/Makefile
+          sed -i 's/^PKG_SRC_PREFIX:=.*$/PKG_SRC_PREFIX:=26.999/' feeds/luci/applications/luci-app-mwan3/Makefile
+          ln -sfn ../../../feeds/packages/net/mwan3 package/feeds/packages/mwan3
+          ln -sfn ../../../feeds/luci/applications/luci-app-mwan3 package/feeds/luci/luci-app-mwan3
+          test -f package/feeds/packages/mwan3/Makefile
+          test -f package/feeds/luci/luci-app-mwan3/Makefile
+          # Empty factory config avoids upstream sample WANs. R7 enables only real WANs.
+          printf "config globals 'globals'\n option mmx_mask '0x3F00'\n" > feeds/packages/net/mwan3/files/etc/config/mwan3
+          test -f feeds/packages/net/mwan3/files/lib/mwan3/mwan3-skeleton.nft
+          cat > .config <<'CONFIG'
+          CONFIG_TARGET_bcm27xx=y
+          CONFIG_TARGET_bcm27xx_bcm2712=y
+          CONFIG_TARGET_bcm27xx_bcm2712_DEVICE_rpi-5=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_ALL_NONSHARED=y
+          CONFIG_ALL_KMODS=y
+          CONFIG_SIGNED_PACKAGES=y
+          CONFIG_LUCI_LANG_ru=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-theme-proton2025=y
+          CONFIG_PACKAGE_ttyd=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_luci-i18n-ttyd-ru=y
+          CONFIG_PACKAGE_openssl-util=y
+          CONFIG_PACKAGE_pciutils=y
+          CONFIG_PACKAGE_umbim=y
+          CONFIG_PACKAGE_mbim-utils=y
+          CONFIG_PACKAGE_luci-proto-mbim=y
+          CONFIG_PACKAGE_uqmi=y
+          CONFIG_PACKAGE_qmodem=y
+          CONFIG_PACKAGE_luci-app-qmodem-next=y
+          CONFIG_PACKAGE_kmod-pcie_mhi=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_pi5-doh-guard=y
+          CONFIG_PACKAGE_luci-i18n-base-ru=y
+          CONFIG_PACKAGE_b4=y
+          CONFIG_PACKAGE_https-dns-proxy=y
+          CONFIG_PACKAGE_luci-app-https-dns-proxy=y
+          CONFIG_PACKAGE_luci-i18n-https-dns-proxy-ru=y
+          CONFIG_PACKAGE_wget-ssl=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_kmod-nft-nat=y
+          CONFIG_PACKAGE_kmod-nft-compat=y
+          CONFIG_PACKAGE_kmod-nf-conntrack=y
+          CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y
+          CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-ipt-nat=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_luci-i18n-package-manager-ru=y
+          CONFIG_PACKAGE_kmod-rtw89-8852be=y
+          CONFIG_PACKAGE_rtl8852be-firmware=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_wireless-regdb=y
+          CONFIG_PACKAGE_kmod-brcmfmac=y
+          CONFIG_PACKAGE_qmodem_INCLUDE_generic-qmi-wwan=y
+          CONFIG_PACKAGE_qmodem_INCLUDE_ADD_PCI_SUPPORT=y
+          CONFIG_PACKAGE_qmodem_VENDOR_MHI_PCIe_DRIVER=y
+          CONFIG_PACKAGE_tom_modem_EARLY_RETURN=y
+          CONFIG_PACKAGE_tom_modem_ENABLE_UBUS_DAEMON=y
+          CONFIG_TARGET_ROOTFS_PARTSIZE=448
+          # CONFIG_TARGET_ROOTFS_EXT4FS is not set
+          # CONFIG_PACKAGE_kmod-qmi_wwan_q is not set
+          # CONFIG_PACKAGE_kmod-qmi_wwan_f is not set
+          # CONFIG_PACKAGE_kmod-qmi_wwan_s is not set
+          CONFIG_PACKAGE_mwan3=y
+          CONFIG_PACKAGE_luci-app-mwan3=y
+          CONFIG_PACKAGE_luci-i18n-mwan3-ru=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_libnetfilter-conntrack=y
+          CONFIG_PACKAGE_ucode-mod-socket=y
+          CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+          CONFIG_PACKAGE_kmod-usb-net-asix=y
+          CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+          CONFIG
+          make defconfig
+          for pkg in mwan3 luci-app-mwan3 luci-i18n-mwan3-ru ip-full libnetfilter-conntrack ucode-mod-socket kmod-usb-net-rtl8152 kmod-usb-net-asix kmod-usb-net-asix-ax88179; do
+            grep -Fxq "CONFIG_PACKAGE_${pkg}=y" .config || { echo "MWAN3 dependency not selected: $pkg"; exit 1; }
+          done
+          for sym in TARGET_bcm27xx_bcm2712_DEVICE_rpi-5 PACKAGE_luci-theme-proton2025 PACKAGE_ttyd PACKAGE_luci-app-ttyd PACKAGE_luci-i18n-ttyd-ru PACKAGE_openssl-util PACKAGE_luci PACKAGE_pciutils PACKAGE_umbim PACKAGE_mbim-utils PACKAGE_luci-proto-mbim PACKAGE_uqmi PACKAGE_qmodem PACKAGE_luci-app-qmodem-next PACKAGE_kmod-pcie_mhi PACKAGE_kmod-usb-net-qmi-wwan PACKAGE_kmod-usb-serial-option PACKAGE_kmod-usb-net-rndis PACKAGE_kmod-usb-net-cdc-ether PACKAGE_kmod-usb-net-cdc-mbim PACKAGE_pi5-doh-guard PACKAGE_luci-i18n-base-ru PACKAGE_b4 PACKAGE_https-dns-proxy PACKAGE_luci-app-https-dns-proxy PACKAGE_luci-i18n-https-dns-proxy-ru PACKAGE_wget-ssl PACKAGE_curl PACKAGE_kmod-nft-queue PACKAGE_kmod-nft-nat PACKAGE_kmod-nft-compat PACKAGE_kmod-nf-conntrack PACKAGE_kmod-nf-conntrack-netlink PACKAGE_jq PACKAGE_kmod-nft-tproxy PACKAGE_kmod-nft-socket PACKAGE_kmod-tun PACKAGE_kmod-ipt-nat PACKAGE_iperf3 PACKAGE_luci-i18n-package-manager-ru PACKAGE_kmod-rtw89-8852be PACKAGE_rtl8852be-firmware PACKAGE_wpad-basic-mbedtls PACKAGE_iw PACKAGE_wireless-regdb PACKAGE_kmod-brcmfmac PACKAGE_qmodem_INCLUDE_generic-qmi-wwan PACKAGE_qmodem_INCLUDE_ADD_PCI_SUPPORT PACKAGE_qmodem_VENDOR_MHI_PCIe_DRIVER PACKAGE_tom_modem_EARLY_RETURN PACKAGE_tom_modem_ENABLE_UBUS_DAEMON; do
+            grep -Fxq "CONFIG_${sym}=y" .config || { echo "Missing config: $sym"; exit 1; }
+          done
+          # Do not load two competing MHI drivers at boot.
+          ! grep -Fxq 'CONFIG_PACKAGE_kmod-mhi-pci-generic=y' .config
+          ! grep -Fxq 'CONFIG_PACKAGE_luci-app-qmodem=y' .config
+          grep -Fxq 'CONFIG_ALL_KMODS=y' .config
+          grep -Fxq 'CONFIG_ALL_NONSHARED=y' .config
+          grep -Fxq 'CONFIG_SIGNED_PACKAGES=y' .config
+          printf 'Optional kmods selected: '; grep -c '^CONFIG_PACKAGE_kmod-.*=m$' .config
+          # R7 configuration runs after the modem has created its logical interface.
+          # No runtime package installations, no changes to APN or modem selection.
+          mkdir -p files/usr/libexec files/etc/init.d files/etc/uci-defaults files/etc/rc.d
+          cat > files/usr/libexec/mwan3-firmware-activate <<'MWAN3_R7_FILE0'
+          #!/bin/sh
+          # Native nftables mwan3, OpenWrt 25.12 only. Changes WAN route metrics; preserves LAN and modem dial settings.
+          set -eu
+          profile=${1:?profile}; action=${2:-install}
+          fail(){ printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+          get(){ uci -q get "$1" 2>/dev/null || true; }
+          sections(){ uci -q show "$1" | sed -n "s/^$1\.\([^.=]*\)=$2$/\1/p"; }
+          board=$(cat /tmp/sysinfo/board_name)
+          case "$profile:$board" in
+           wh3000:huasifei,wh3000-pro*|h5000m:hiveton,h5000m*|rp5:raspberrypi,5-model-b*) ;;
+           *) fail "Wrong router: $profile / $board";;
+          esac
+          . /etc/openwrt_release
+          case "$DISTRIB_RELEASE" in 25.12.*) ;; *) fail "Unsupported OpenWrt $DISTRIB_RELEASE";; esac
+          for c in apk curl jq uci ubus nft sha256sum ip; do command -v "$c" >/dev/null || fail "Missing $c"; done
+          state=/root/mwan3-nft-fix
+          mkdir -p "$state"; chmod 700 "$state"
+          lock=/tmp/mwan3-nft-fix.lock
+          mkdir "$lock" || fail 'Another installer is running'
+          work=$(mktemp -d /tmp/mwan3-nft.XXXXXX)
+          trap 'rm -rf "$work"; rmdir "$lock"' EXIT
+          trap 'exit 1' HUP INT TERM
+          service=/etc/init.d/mwan3
+          stop_service(){ if [ -x "$service" ]; then "$service" stop || true; "$service" disable || true; fi; }
+          if [ "$action" = disable ]; then stop_service; echo 'MWAN3 disabled. Existing network and modem settings preserved.'; exit 0; fi
+          case "$action" in
+           install) ;;
+           activate) [ -e "$state/installed" ] || fail 'MWAN3 installation marker not found; no APK downloads in activate mode';;
+           *) fail 'Unknown action';;
+          esac
+          # Require real IPv4 HTTPS with certificate validation, not a particular public IP.
+          # Some mobile carriers drop Cloudflare/Google, even when other HTTPS works.
+          http(){ curl --noproxy '*' -4 -fsSL --connect-timeout 12 --max-time 120 --retry 1 "$@"; }
+          probe_url=''
+          probe(){
+           previous=$probe_url
+           tried_previous=0
+           for url in $previous https://downloads.openwrt.org/ https://api.github.com/ https://openwrt.org/ https://example.com/ https://www.yandex.ru/; do
+            [ "$url" = "$previous" ] && [ "${tried_previous:-0}" = 1 ] && continue
+            [ "$url" != "$previous" ] || tried_previous=1
+            if curl --noproxy '*' -4 -fsSL --connect-timeout 7 --max-time 15 "$url" -o /dev/null 2>/dev/null; then
+             probe_url=$url
+             echo "IPv4 HTTPS/DNS: PASS ($url)"
+             return 0
+            fi
+            echo "HTTPS unavailable: $url; trying another endpoint" >&2
+           done
+           tried_previous=0
+           return 1
+          }
+          echo '=== MWAN3 R7: WIRED PRIMARY / METRIC 10 / WAN FIRST ==='
+          echo 'Checking router connectivity (multiple independent HTTPS endpoints)...'
+          probe || fail 'No HTTPS endpoint reached over IPv4. No routing settings changed.'
+          # Record running B4 and working DoH endpoints for verification after activation.
+          b4_was=0
+          nft list table inet b4_mangle >/dev/null 2>&1 && b4_was=1 || true
+          doh_ports=''
+          for port in 5053 5054; do
+           if nslookup openwrt.org "127.0.0.1:$port" 2>/dev/null | grep -q '^Name:'; then doh_ports="$doh_ports $port"; fi
+          done
+          services_ok(){
+           if [ "$b4_was" = 1 ]; then nft list table inet b4_mangle >/dev/null 2>&1 || return 1; fi
+           for port in $doh_ports; do nslookup openwrt.org "127.0.0.1:$port" 2>/dev/null | grep -q '^Name:' || return 1; done
+           return 0
+          }
+          # Guard existing manual configuration: never overwrite it.
+          if [ -e /etc/config/mwan3 ] && [ ! -e "$state/managed" ]; then
+           fail 'Existing unmanaged mwan3 configuration. Back it up and remove deliberately before using this installer.'
+          fi
+          arch=$(head -n 1 /etc/apk/arch)
+          case "$arch" in aarch64_cortex-a53|aarch64_cortex-a76) ;; *) fail "Unexpected APK architecture $arch";; esac
+          fetch_release(){
+           repo=$1; endpoint=$2; kind=$3
+           echo "Downloading $kind release metadata from $repo..." >&2
+           http -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/releases/$endpoint" -o "$work/$kind.json" || fail "Could not download $kind release metadata"
+           if [ "$kind" = core ]; then
+            asset=$(jq -cer --arg suffix "_openwrt-25.12_$arch.apk" '[.assets[] | select((.name|startswith("mwan3-")) and (.name|endswith($suffix)))] | if length==1 then .[0] else error("no unique matching core APK") end' "$work/$kind.json")
+           else
+            asset=$(jq -cer '[.assets[] | select((.name|startswith("luci-app-mwan3_")) and (.name|endswith(".apk")))] | if length==1 then .[0] else error("no unique matching LuCI APK") end' "$work/$kind.json")
+           fi
+           jq -e '.draft==false and .prerelease==false' "$work/$kind.json" >/dev/null || fail 'Release is not stable'
+           name=$(printf '%s' "$asset" | jq -r '.name'); url=$(printf '%s' "$asset" | jq -r '.browser_download_url'); digest=$(printf '%s' "$asset" | jq -r '.digest // empty')
+           case "$name" in ''|*[!A-Za-z0-9._-]*) fail 'Invalid asset name';; esac
+           case "$url" in "https://github.com/$repo/releases/download/"*) ;; *) fail 'Unexpected asset URL';; esac
+           case "$digest" in sha256:*) hash=${digest#sha256:};; *) fail 'GitHub asset has no SHA256 digest';; esac
+           [ "${#hash}" = 64 ] || fail 'Invalid SHA256 digest'
+           case "$hash" in *[!0-9a-f]*) fail 'Invalid SHA256 digest';; esac
+           echo "Downloading $name..." >&2
+           http "$url" -o "$work/$name" || fail "Could not download $name"
+           (cd "$work"; printf '%s  %s\n' "$hash" "$name" | sha256sum -c -) >&2 || fail "SHA256 mismatch: $name"
+           printf '%s\n' "$work/$name"
+          }
+          # Use a private, signed repository snapshot. Curl -4 avoids uclient/wget SSL EOF.
+          # No change to /etc/apk/repositories*, keys, or the system cache.
+          repo_list="$work/repositories.list"
+          repo_map="$work/repository-map"
+          prepare_repos(){
+           [ ! -s "$repo_list" ] || return 0
+           : > "$repo_list"; : > "$repo_map"
+           release_base="https://downloads.openwrt.org/releases/$DISTRIB_RELEASE/packages/$arch"
+           # Include only the exact custom feed configured on this firmware plus real official feeds.
+           {
+            for f in /etc/apk/repositories /etc/apk/repositories.d/*.list; do
+             [ -r "$f" ] || continue
+             sed -n 's/^[[:space:]]*\(https:\/\/raw\.githubusercontent\.com\/[^[:space:]]*\/refs\/tags\/[^[:space:]]*\/packages\.adb\)[[:space:]]*$/\1/p' "$f"
+            done
+            for feed in base packages luci routing; do printf '%s/%s/packages.adb\n' "$release_base" "$feed"; done
+           } | awk 'NF && !seen[$0]++' > "$work/repo-urls"
+           n=0
+           while IFS= read -r origin; do
+            n=$((n+1))
+            mkdir -p "$work/repo-$n"
+            local_index="$work/repo-$n/packages.adb"
+            echo "Fetching signed index: $origin"
+            if http "$origin" -o "$local_index" && apk verify "$local_index"; then
+             printf '%s\n' "$local_index" >> "$repo_list"
+             printf '%s|%s\n' "$local_index" "${origin%/packages.adb}" >> "$repo_map"
+            else
+             rm -f "$local_index"
+             echo "WARNING: Index unavailable or untrusted: $origin" >&2
+            fi
+           done < "$work/repo-urls"
+           [ -s "$repo_list" ] || { echo 'No signed APK indexes available' >&2; return 1; }
+          }
+          local_apk(){ apk --repositories-file "$repo_list" --no-network "$@"; }
+          install_dependencies(){
+           # Only request missing packages; never force a reinstall or system upgrade.
+           missing=''
+           for dep in "$@"; do
+            if ! apk --repositories-file /dev/null --no-network info -e "$dep" >/dev/null 2>&1; then missing="$missing $dep"; fi
+           done
+           [ -n "$missing" ] || return 0
+           prepare_repos || return 1
+           echo "Solving signed dependencies:$missing"
+           # The solver is the real APK 3.x, not a hand-maintained dependency list.
+           if ! local_apk add --simulate $missing > "$work/deps-plan" 2>&1; then
+            cat "$work/deps-plan" >&2
+            return 1
+           fi
+           cat "$work/deps-plan"
+           # apk pads counters when >=10 transactions. Normalize before parsing.
+           sed -i 's/^([[:space:]]*/(/' "$work/deps-plan"
+           # Reject ANY transaction action other than new installs; existing firmware ABI is sacred.
+           if awk '$1 ~ /^\([0-9]+\/[0-9]+\)$/ && $2!="Installing" {bad=1} END {exit !bad}' "$work/deps-plan"; then
+            echo 'Refusing transaction that changes installed firmware packages' >&2
+            return 1
+           fi
+           awk '$1 ~ /^\([0-9]+\/[0-9]+\)$/ && $2=="Installing" {v=$4;gsub(/[()]/,"",v);print $3 "|" v}' "$work/deps-plan" > "$work/deps-selected"
+           [ -s "$work/deps-selected" ] || { echo 'Dependencies already satisfied by installed providers'; return 0; }
+           while IFS='|' read -r pkg ver; do
+            case "$pkg:$ver" in *[!A-Za-z0-9._+~:-]*) echo 'Invalid selected package name/version' >&2; return 1;; esac
+            [ -n "$pkg" ] && [ -n "$ver" ] || return 1
+            # Query exact version selected by apk; preserve each repository identity.
+            local_apk query --from repositories --all-matches --format json --fields name,version,repositories "$pkg" > "$work/deps-query.json" || return 1
+            jq -er --arg p "$pkg" --arg v "$ver" '[.[] | select(.name==$p and .version==$v) | .repositories[]?] | unique | if length>0 then .[] else error("selected package missing from signed index") end' "$work/deps-query.json" > "$work/deps-locations" || return 1
+            while IFS= read -r local_index; do
+             origin=$(awk -F '|' -v p="$local_index" '$1==p{print $2;exit}' "$repo_map")
+             [ -n "$origin" ] || { echo "Unknown index: $local_index" >&2; return 1; }
+             file="$pkg-$ver.apk"
+             target="${local_index%/*}/$file"
+             echo "Fetching dependency from signed index: $file"
+             http "$origin/$file" -o "$target" || return 1
+             # OpenWrt build feeds sign the ADB index, not necessarily every APK.
+             # The offline apk transaction below enforces package identity from that signed index.
+             [ -s "$target" ] || return 1
+            done < "$work/deps-locations"
+           done < "$work/deps-selected"
+           # Apk checks downloaded content against its trusted index, with network disabled.
+           if ! local_apk add --simulate $missing > "$work/deps-plan2" 2>&1; then cat "$work/deps-plan2" >&2; return 1; fi
+           sed -i 's/^([[:space:]]*/(/' "$work/deps-plan2"
+           awk '$1 ~ /^\([0-9]+\/[0-9]+\)$/ {print}' "$work/deps-plan" > "$work/actions1"
+           awk '$1 ~ /^\([0-9]+\/[0-9]+\)$/ {print}' "$work/deps-plan2" > "$work/actions2"
+           cmp -s "$work/actions1" "$work/actions2" || { echo 'APK transaction changed; refusing installation' >&2; return 1; }
+           local_apk add $missing || return 1
+           apk --repositories-file /dev/null --no-network add --simulate $missing || return 1
+          }
+          # On rerun keep the exact version already installed by this script.
+          if [ ! -e "$state/installed" ]; then
+           core=$(fetch_release dl12345/mwan3 tags/v3.6.12-1 core) || fail 'Core release download/validation failed'
+           ui=$(fetch_release dl12345/luci-app-mwan3 latest ui) || fail 'LuCI release download/validation failed'
+           # Install dependencies using trusted repository keys first, not --allow-untrusted.
+           install_dependencies ip-full libnetfilter-conntrack kmod-nft-core nftables-json rpcd-mod-ucode jshn ucode ucode-mod-rtnl ucode-mod-uloop ucode-mod-uci ucode-mod-ubus ucode-mod-fs ucode-mod-socket ucode-mod-log || fail 'Native dependency installation failed (no routing changed)'
+           apk --repositories-file /dev/null --no-network add --simulate --force-non-repository --allow-untrusted "$core" "$ui" || fail 'APK dry run failed'
+           # A disabled config prevents postinst from activating the upstream sample WANs.
+           printf "config globals 'globals'\n\toption mmx_mask '0x3F00'\n" >/etc/config/mwan3
+           touch "$state/managed"
+           if ! apk --repositories-file /dev/null --no-network add --force-non-repository --allow-untrusted "$core" "$ui"; then stop_service; fail 'APK install failed; routing not activated'; fi
+           stop_service
+           cp "$work/core.json" "$state/core-release.json"; cp "$work/ui.json" "$state/ui-release.json"
+           touch "$state/installed"
+          else
+           echo 'MWAN3 and LuCI already installed: activation only; no APK downloads.'
+          fi
+          [ -x "$service" ] || fail 'MWAN3 init script missing'
+          apk --repositories-file /dev/null --no-network info -e mwan3 >/dev/null && apk --repositories-file /dev/null --no-network info -e luci-app-mwan3 >/dev/null || fail 'Missing installed package'
+          # Do not overwrite any previously generated policy edited through LuCI.
+          if [ -e "$state/config.sha256" ] && ! sha256sum -c "$state/config.sha256" >/dev/null 2>&1; then
+           fail 'MWAN3 settings changed in LuCI; preserving user configuration'
+          fi
+          # Retain a unique WAN firewall zone, and only use interfaces already in that zone.
+          zone=''; for z in $(sections firewall zone); do
+           [ "$(get firewall.$z.name)" = wan ] || continue
+           [ -z "$zone" ] || fail 'Multiple WAN zones'; zone=$z
+          done
+          [ -n "$zone" ] || fail 'WAN firewall zone missing'
+          [ "$(get firewall.$zone.masq)" = 1 ] || fail 'WAN IPv4 masquerade not enabled'
+          nft list chain inet fw4 forward_lan | grep -q 'jump accept_to_wan' || fail 'Active LAN -> WAN firewall forwarding not found'
+          nft list chain inet fw4 srcnat_wan | grep -q 'masquerade' || fail 'Active IPv4 WAN masquerade not found'
+          wanlist=$(get firewall.$zone.network)
+          # Discover a current cellular logical interface, not a hard-coded USB number.
+          mobile=''; mobile_parent=''; configured=''; configured_count=0
+          for n in $(sections network interface); do
+           case "$n" in ''|*[!A-Za-z0-9_]*) continue;; esac
+           case "$(get network.$n.proto)" in dhcpv6|none) continue;; esac
+           case " $(get firewall.$zone.network) " in *" $n "*) ;; *) continue;; esac
+           case "$(get network.$n.proto)" in xmm|modemmanager) [ "$profile" != rp5 ] || continue;; *)
+            id=$(get network.$n.modem_config); [ -n "$id" ] && [ -n "$(get qmodem.$id.data_interface)" ] || continue;; esac
+           configured=$n; configured_count=$((configured_count+1))
+           active=''
+           for candidate in "$n" "${n}_4" "${n}_6"; do
+            st=$(ifstatus "$candidate" 2>/dev/null || echo '{}')
+            if printf '%s' "$st" | jq -e '.up==true and ((."ipv4-address"//[])|length>0) and ([.route[]? | select(.target=="0.0.0.0" and .mask==0)]|length>0)' >/dev/null; then
+             active=$candidate; break
+            fi
+           done
+           [ -n "$active" ] || continue
+           [ -z "$mobile" ] || fail 'Multiple active modems; choose policy in LuCI instead'
+           mobile=$active; mobile_parent=$n
+          done
+          if [ -z "$mobile" ] && [ "$configured_count" = 1 ]; then
+           mobile=$configured; mobile_parent=$configured
+          fi
+          [ -n "$mobile" ] || fail 'No unique cellular logical interface found in WAN zone'
+          echo "Cellular WAN: $mobile"
+          # RP5 optional signed drivers, never force a mismatched kernel package.
+          if [ "$profile" = rp5 ] && [ "$action" != activate ]; then
+           for driver in kmod-usb-net-rtl8152 kmod-usb-net-asix kmod-usb-net-asix-ax88179; do
+            apk --repositories-file /dev/null --no-network info -e "$driver" >/dev/null 2>&1 && continue
+            if ! install_dependencies "$driver"; then echo "WARNING: signed matching $driver unavailable"; fi
+           done
+          fi
+          # Preserve current config until everything has been checked.
+          backup="$state/backup-$(date +%Y%m%d-%H%M%S)-$$"; mkdir -m 700 "$backup"
+          for f in mwan3 network firewall; do cp -p "/etc/config/$f" "$backup/$f"; done
+          was_enabled=0; "$service" enabled && was_enabled=1 || true
+          was_running=0; "$service" running && was_running=1 || true
+          changed=0; network_changed=0; firewall_changed=0; qmodem_changed=0; usb_created=0
+          for package in network firewall qmodem; do
+           [ -z "$(uci -q changes "$package" 2>/dev/null || true)" ] || fail "Pending UCI edits in $package; save or revert them first"
+          done
+          [ ! -f /etc/config/qmodem ] || cp -p /etc/config/qmodem "$backup/qmodem"
+          rollback(){
+           echo 'ROLLBACK: restoring configuration and previous service state' >&2
+           stop_service
+           cp -p "$backup/mwan3" /etc/config/mwan3
+           if [ "$network_changed" = 1 ]; then
+            [ "$usb_created" = 0 ] || ifdown usbwan 2>/dev/null || true
+            uci -q revert network || true
+            cp -p "$backup/network" /etc/config/network
+           fi
+           if [ "$qmodem_changed" = 1 ]; then
+            uci -q revert qmodem || true; cp -p "$backup/qmodem" /etc/config/qmodem
+           fi
+           if [ "$firewall_changed" = 1 ]; then
+            uci -q revert firewall || true; cp -p "$backup/firewall" /etc/config/firewall
+           fi
+           if [ "$network_changed" = 1 ]; then
+            ubus call network reload >/dev/null 2>&1 || true
+            [ "$firewall_changed" = 0 ] || /etc/init.d/firewall reload >/dev/null 2>&1 || true
+           fi
+           [ "$was_enabled" = 0 ] || "$service" enable || true
+           [ "$was_running" = 0 ] || "$service" start || true
+          }
+          trap 'rc=$?; trap - EXIT; if [ "$rc" != 0 ] && [ "$changed" = 1 ]; then rollback; fi; rm -rf "$work"; rmdir "$lock"; exit "$rc"' EXIT
+          backupwan=''; new_usb_dev=''
+          if [ "$profile" = rp5 ]; then
+           if [ "$(get network.usbwan)" = interface ]; then
+            existing_dev=$(get network.usbwan.device)
+            case "$existing_dev" in ""|eth0|br-*|@*|*[!A-Za-z0-9_.:-]*) fail 'Unsafe existing usbwan device';; esac
+            [ "$(get network.usbwan.proto)" = dhcp ] || fail 'Existing usbwan is not DHCP'
+            case " $wanlist " in *' usbwan '*) backupwan=usbwan;; *) fail 'Existing usbwan is not in WAN zone';; esac
+           else
+            candidates=''
+            for p in /sys/class/net/*; do
+             dev=${p##*/}; [ "$dev" != eth0 ] || continue
+             [ -e "$p/device/driver" ] || continue
+             driver=$(basename "$(readlink -f "$p/device/driver")")
+             case "$driver" in r8152|asix|ax88179_178a) ;; *) continue;; esac
+             case "$(readlink -f "$p/device")" in */usb[0-9]*/*) ;; *) continue;; esac
+             [ ! -e "$p/master" ] || continue
+             # Any reference in UCI (including a bridge port) excludes the adapter.
+             if uci show network | tr "' " '\n\n' | grep -Fx "$dev" >/dev/null; then continue; fi
+             if ubus call network.interface dump | jq -e --arg d "$dev" '.interface[]|select(.device==$d or .l3_device==$d)' >/dev/null; then continue; fi
+             candidates="$candidates $dev"
+            done
+            set -- $candidates
+            [ "$#" -le 1 ] || fail 'Multiple unused USB Ethernet adapters. Configure usbwan manually.'
+            if [ "$#" = 1 ]; then
+             dev=$1; echo "Verified USB Ethernet: $dev"
+             new_usb_dev=$dev
+             backupwan=usbwan
+            fi
+           fi
+          else
+           case " $wanlist " in *' wan '*)
+            case "$(get network.wan.proto)" in dhcp|static|pppoe) backupwan=wan;; esac;; esac
+          fi
+          if [ -z "$backupwan" ]; then
+           rm -f /tmp/luci-indexcache; rm -rf /tmp/luci-modulecache
+           echo 'MWAN3 installed; no second WAN configured. Existing connection unchanged.'
+           echo 'Connect USB Ethernet (RP5) or configure wired WAN, then run this installer again.'
+           # Do not stop a previously running manually configured instance.
+           exit 0
+          fi
+          [ "$mobile" != "$backupwan" ] || fail 'Primary and backup are identical'
+          # Accept OR-only mark writes proven disjoint from MWAN3's six-bit mask.
+          # These exact conditional OR forms occur in the existing firewall. They preserve
+          # every other bit, and their read mask must also be disjoint.
+          marks_ok(){
+           nft list ruleset > "$work/pre-mwan3-nft" || return 1
+           grep -E '(meta|ct) mark set' "$work/pre-mwan3-nft" > "$work/mark-writers" || true
+           while IFS= read -r line; do
+            fields=$(printf '%s\n' "$line" | sed -nE 's/^[[:space:]]*meta mark & (0[xX][[:xdigit:]]+) == (0[xX][[:xdigit:]]+) ct mark set ct mark \| (0[xX][[:xdigit:]]+)[[:space:]]*$/\1 \2 \3/p')
+            set -- $fields
+            if [ "$#" != 3 ]; then echo "Unrecognized mark writer: $line" >&2; return 1; fi
+            for bits in "$@"; do
+             [ "${#bits}" -le 10 ] || return 1
+             if [ "$((bits & 0x3F00))" -ne 0 ]; then
+              echo "MWAN3 mask overlaps existing firewall mark: $line" >&2
+              return 1
+             fi
+            done
+            printf 'Existing mark %s is compatible with MWAN3 mask 0x3F00\n' "$3"
+           done < "$work/mark-writers"
+           return 0
+          }
+          if [ "$was_running" = 0 ]; then
+           if ip -4 rule show | grep -E 'fwmark' >&2; then fail 'Existing IPv4 policy marks detected; activation refused to avoid conflict'; fi
+           marks_ok || fail 'Conflicting or unknown nft mark writer; activation refused'
+          fi
+          # Route metrics and failover member metrics are separate. Preserve a safe
+          # cellular metric, including the QModem profile that regenerates the interface.
+          metric_gt10(){
+           case "$1" in ''|*[!0-9]*) return 1;; esac
+           [ "${#1}" -le 9 ] && [ "$1" -gt 10 ]
+          }
+          mobile_metric=$(get network.$mobile_parent.metric)
+          q_id=''
+          case "$(get network.$mobile_parent.proto)" in xmm|modemmanager) ;;
+           *) q_id=$(get network.$mobile_parent.modem_config);;
+          esac
+          q_metric=''
+          if [ -n "$q_id" ]; then
+           q_metric=$(get qmodem.$q_id.metric)
+           if metric_gt10 "$q_metric"; then mobile_metric=$q_metric; fi
+          fi
+          metric_gt10 "$mobile_metric" || mobile_metric=20
+          changed=1
+          stop_service
+          if [ -n "$new_usb_dev" ]; then
+           usb_created=1; network_changed=1; firewall_changed=1
+           uci set network.usbwan=interface
+           uci set "network.usbwan.device=$new_usb_dev"
+           uci set network.usbwan.proto=dhcp
+           uci set network.usbwan.metric=10
+           uci add_list "firewall.$zone.network=usbwan"
+          fi
+          if [ "$(get network.$backupwan.metric)" != 10 ]; then
+           network_changed=1
+           uci set "network.$backupwan.metric=10"
+          fi
+          if [ "$(get network.$mobile_parent.metric)" != "$mobile_metric" ]; then
+           network_changed=1
+           uci set "network.$mobile_parent.metric=$mobile_metric"
+          fi
+          if [ "$mobile" != "$mobile_parent" ] && [ "$(get network.$mobile)" = interface ] &&
+             [ "$(get network.$mobile.metric)" != "$mobile_metric" ]; then
+           network_changed=1
+           uci set "network.$mobile.metric=$mobile_metric"
+          fi
+          if [ -n "$q_id" ] && [ "$q_metric" != "$mobile_metric" ]; then
+           [ -f "$backup/qmodem" ] || fail 'QModem configuration backup missing'
+           qmodem_changed=1
+           uci set "qmodem.$q_id.metric=$mobile_metric"
+           uci commit qmodem
+          fi
+          if [ "$network_changed" = 1 ]; then uci commit network; fi
+          if [ "$firewall_changed" = 1 ]; then uci commit firewall; fi
+          if [ "$network_changed" = 1 ]; then
+           ubus call network reload >/dev/null
+           if [ "$firewall_changed" = 1 ]; then /etc/init.d/firewall reload; fi
+           if [ "$usb_created" = 1 ]; then ifup usbwan; fi
+          fi
+          [ "$(get network.$backupwan.metric)" = 10 ] || fail 'Wired metric was not saved'
+          [ "$(get network.$mobile_parent.metric)" = "$mobile_metric" ] || fail 'Cellular metric was not saved'
+          echo "Route metrics: $backupwan=10; $mobile=$mobile_metric"
+          # Check main table default route metrics for connected interfaces. An unplugged
+          # WAN is valid; it must not prevent activating a cellular backup.
+          route_metric_ok(){
+           iface=$1; expected=$2
+           status=$(ifstatus "$iface" 2>/dev/null || echo '{}')
+           dev=$(printf '%s' "$status" | jq -r 'if .up==true then .l3_device // empty else empty end')
+           [ -n "$dev" ] || return 0
+           routes=$(ip -4 route show table main default dev "$dev") || return 1
+           [ -n "$routes" ] || return 0
+           printf '%s\n' "$routes" | awk -v expected="$expected" '
+            /^default / {
+             m=0; for(i=1;i<NF;i++) if($i=="metric") m=$(i+1)
+             if(expected=="backup" ? m<=10 : m!=10) bad=1
+            } END {exit bad+0}'
+          }
+          # Native policy is IPv4 only.
+          cat > "$work/config" <<EOF
+          config globals 'globals'
+           option mmx_mask '0x3F00'
+          config interface '$backupwan'
+           option enabled '1'
+           option family 'ipv4'
+           option track_method 'ping'
+           list track_ip '1.1.1.1'
+           list track_ip '8.8.8.8'
+           list track_ip '77.88.8.8'
+           option reliability '1'
+           option count '1'
+           option timeout '2'
+           option interval '5'
+           option down '3'
+           option up '3'
+          config interface '$mobile'
+           option enabled '1'
+           option family 'ipv4'
+           option track_method 'ping'
+           list track_ip '1.1.1.1'
+           list track_ip '8.8.8.8'
+           list track_ip '77.88.8.8'
+           option reliability '1'
+           option count '1'
+           option timeout '2'
+           option interval '5'
+           option down '3'
+           option up '3'
+          config member 'wired_primary'
+           option interface '$backupwan'
+           option metric '1'
+           option weight '1'
+          config member 'mobile_backup'
+           option interface '$mobile'
+           option metric '2'
+           option weight '1'
+          config policy 'wired_failover'
+           list use_member 'wired_primary'
+           list use_member 'mobile_backup'
+           option last_resort 'default'
+          config rule 'default_v4'
+           option family 'ipv4'
+           option dest_ip '0.0.0.0/0'
+           option use_policy 'wired_failover'
+          EOF
+          cp "$work/config" /etc/config/mwan3
+          uci -q show mwan3 >/dev/null || fail 'Invalid UCI config'
+          "$service" start || fail 'MWAN3 start failed'
+          ready=0
+          for i in 1 2 3 4 5 6; do
+           sleep 5
+           if nft list table inet mwan3 > "$work/active-mwan3-nft" 2>/dev/null &&
+              grep -q 'hook prerouting' "$work/active-mwan3-nft" &&
+              grep -q 'hook output' "$work/active-mwan3-nft" &&
+              route_metric_ok "$backupwan" primary && route_metric_ok "$mobile" backup &&
+              probe && services_ok; then ready=1; break; fi
+          done
+          if [ "$ready" != 1 ]; then
+           echo 'Current MWAN3 status:' >&2
+           mwan3 status >&2 || true
+           nft list table inet mwan3 >&2 || true
+           fail 'Native inet mwan3 hooks or Internet check failed (rolling back)'
+          fi
+          "$service" enable || fail 'Unable to enable autostart'
+          sha256sum /etc/config/mwan3 > "$state/config.sha256"
+          changed=0
+          rm -f /tmp/luci-indexcache; rm -rf /tmp/luci-modulecache
+          mwan3 status || true
+          printf 'PASS: native inet mwan3 table + router HTTPS/DNS. Primary %s, backup %s.\n' "$backupwan" "$mobile"
+          printf 'Backup: %s\n' "$backup"
+          echo 'B4 table and previously working DoH endpoints: PASS'
+          echo 'Wired WAN is primary; cellular is fallback. Physical failover requires both links. IPv6 policy unchanged. No reboot.'
+          MWAN3_R7_FILE0
+          chmod 755 files/usr/libexec/mwan3-firmware-activate
+          sh -n files/usr/libexec/mwan3-firmware-activate
+          cat > files/usr/libexec/mwan3-wan-order <<'MWAN3_R7_FILE1'
+          #!/bin/sh
+          set -eu
+          profile=${1:-auto}
+          board=$(cat /tmp/sysinfo/board_name)
+          case "$profile:$board" in
+           auto:huasifei,wh3000-pro*|wh3000:huasifei,wh3000-pro*|auto:hiveton,h5000m*|h5000m:hiveton,h5000m*) wired=wan;;
+           auto:raspberrypi,5-model-b*|rp5:raspberrypi,5-model-b*) wired=usbwan;;
+           *) echo "Unsupported router: $board"; exit 1;;
+          esac
+          [ "$(uci -q get mwan3.$wired)" = interface ] || { echo "No MWAN3 $wired interface"; exit 1; }
+          [ -z "$(uci -q changes mwan3)" ] || { echo 'Save pending MWAN3 edits first'; exit 1; }
+          first=$(uci show mwan3 | sed -n 's/^mwan3\.\([^.=]*\)=interface$/\1/p' | head -n1)
+          [ -n "$first" ] || exit 1
+          if [ "$first" != "$wired" ]; then
+           pos=$(uci show mwan3 | awk -v key="mwan3.$first=interface" '$0==key {print n+0;exit} /^mwan3\.[^.]+=[^=]+$/ {n++}')
+           case "$pos" in ''|*[!0-9]*) exit 1;; esac
+           state=/root/mwan3-nft-fix
+           keep_hash=0
+           if [ -f "$state/config.sha256" ] && sha256sum -c "$state/config.sha256" >/dev/null 2>&1; then keep_hash=1; fi
+           backup="/root/mwan3-order-backup-$(date +%Y%m%d-%H%M%S)-$$"
+           cp -p /etc/config/mwan3 "$backup"
+           if ! uci reorder "mwan3.$wired=$pos" || ! uci commit mwan3; then
+            uci -q revert mwan3 || true
+            cp -p "$backup" /etc/config/mwan3
+            exit 1
+           fi
+           if [ "$(uci show mwan3 | sed -n 's/^mwan3\.\([^.=]*\)=interface$/\1/p' | head -n1)" != "$wired" ]; then
+            cp -p "$backup" /etc/config/mwan3
+            echo 'Order verification failed; backup restored'; exit 1
+           fi
+           if [ "$keep_hash" = 1 ]; then sha256sum /etc/config/mwan3 > "$state/config.sha256"; fi
+          fi
+          echo "PASS: $wired first in MultiWAN Manager. No service restart, no interface reconnect."
+          MWAN3_R7_FILE1
+          chmod 755 files/usr/libexec/mwan3-wan-order
+          sh -n files/usr/libexec/mwan3-wan-order
+          cat > files/etc/uci-defaults/99-mwan3-provision <<'MWAN3_R7_FILE2'
+          #!/bin/sh
+          # First-boot provisioning only. Never replace custom policy.
+          state=/root/mwan3-nft-fix
+          get(){ uci -q get "$1" 2>/dev/null || true; }
+          mkdir -p "$state" && chmod 700 "$state" || exit 1
+          # Migrate the display order of a retained R6 policy; do not activate or alter
+          # the user's custom policy or the service's enabled/disabled state.
+          if [ "$(get mwan3.wired_primary)" = member ] && [ "$(get mwan3.mobile_backup)" = member ] &&
+             [ "$(get mwan3.wired_failover)" = policy ]; then
+           /usr/libexec/mwan3-wan-order auto || exit 1
+           exit 0
+          fi
+          # Only a genuinely empty package default is eligible for provisioning.
+          [ "$(uci -q show mwan3 | sed -n 's/^mwan3\.\([^.=]*\)=[^=]*$/\1/p')" = globals ] || exit 0
+          [ "$(get mwan3.globals.mmx_mask)" = 0x3F00 ] || exit 0
+          [ -z "$(uci -q changes mwan3)" ] || exit 1
+          # factory config does not activate the upstream example interfaces.
+          case "$(cat /tmp/sysinfo/board_name)" in
+           huasifei,wh3000-pro*|hiveton,h5000m*)
+             case "$(get network.wan.proto)" in dhcp|static|pppoe)
+               if [ "$(get network.wan.metric)" != 10 ] && [ -z "$(uci -q changes network)" ]; then
+                 uci set network.wan.metric=10 && uci commit network || exit 1
+               fi;;
+             esac;;
+          esac
+          /etc/init.d/mwan3 disable || exit 1
+          rm -f "$state/config.sha256"
+          touch "$state/managed" "$state/installed" "$state/firmware-pending" || exit 1
+          /etc/init.d/mwan3-provision enable || exit 1
+          exit 0
+          MWAN3_R7_FILE2
+          chmod 755 files/etc/uci-defaults/99-mwan3-provision
+          sh -n files/etc/uci-defaults/99-mwan3-provision
+          cat > files/usr/libexec/mwan3-provision <<'MWAN3_R7_FILE3'
+          #!/bin/sh
+          # Run only while a fresh firmware factory policy is pending. No APK downloads.
+          state=/root/mwan3-nft-fix
+          get(){ uci -q get "$1" 2>/dev/null || true; }
+          case "$(cat /tmp/sysinfo/board_name)" in
+           huasifei,wh3000-pro*) profile=wh3000;;
+           hiveton,h5000m*) profile=h5000m;;
+           raspberrypi,5-model-b*) profile=rp5;;
+           *) exit 0;;
+          esac
+          attempts=0
+          while [ -f "$state/firmware-pending" ]; do
+           # Do not overwrite any policy created manually while waiting.
+           if [ "$(uci -q show mwan3 | sed -n 's/^mwan3\.\([^.=]*\)=[^=]*$/\1/p')" != globals ]; then
+             rm -f "$state/firmware-pending"; exit 0
+           fi
+           # Wait for the modem dialer to create its own network section.
+           if ! uci -q show network | grep -Eq '\.(modem_config|proto)=.*(xmm|modemmanager)|\.modem_config='; then sleep 15; continue; fi
+           # On RP5, wait for an optional USB Ethernet adapter. Never use eth0.
+           if [ "$profile" = rp5 ] && [ "$(get network.usbwan)" != interface ]; then
+             found=0
+             for p in /sys/class/net/*; do
+               [ "${p##*/}" != eth0 ] && [ -e "$p/device/driver" ] || continue
+               case "$(basename "$(readlink -f "$p/device/driver")")" in r8152|asix|ax88179_178a) found=1;; esac
+             done
+             [ "$found" = 1 ] || { sleep 30; continue; }
+           fi
+           # Check normal IPv4 default route before attempting the validated R7 installer.
+           ip -4 route show default | grep -q '^default' || { sleep 15; continue; }
+           if /usr/libexec/mwan3-firmware-activate "$profile" activate > /tmp/mwan3-provision.log 2>&1 &&
+              [ "$(get mwan3.wired_failover)" = policy ]; then
+             rm -f "$state/firmware-pending"
+             logger -t mwan3-provision 'WAN primary; cellular backup configured'
+             exit 0
+           fi
+           attempts=$((attempts+1))
+           logger -t mwan3-provision "Activation deferred (attempt $attempts); existing connection retained. See /tmp/mwan3-provision.log"
+           [ "$attempts" -lt 3 ] || exit 0
+           sleep 60
+          done
+          MWAN3_R7_FILE3
+          chmod 755 files/usr/libexec/mwan3-provision
+          sh -n files/usr/libexec/mwan3-provision
+          cat > files/etc/init.d/mwan3-provision <<'MWAN3_R7_FILE4'
+          #!/bin/sh /etc/rc.common
+          START=99
+          USE_PROCD=1
+          start_service() {
+           [ -f /root/mwan3-nft-fix/firmware-pending ] || return 0
+           procd_open_instance
+           procd_set_param command /usr/libexec/mwan3-provision
+           procd_set_param stdout 1
+           procd_set_param stderr 1
+           procd_close_instance
+          }
+          MWAN3_R7_FILE4
+          chmod 755 files/etc/init.d/mwan3-provision
+          sh -n files/etc/init.d/mwan3-provision
+          ln -sfn ../init.d/mwan3-provision files/etc/rc.d/S99mwan3-provision
+          make -j"$(nproc)" download
+          make -j"$(nproc)" V=s
+
+          python3 - <<'ROOTFS_CHECK'
+          from pathlib import Path
+          roots=list(Path('build_dir').glob('target-*/root-bcm27xx'))
+          assert len(roots)==1, roots
+          root=roots[0]
+          for p in Path('files').rglob('*'):
+              if p.is_file():
+                  rel=p.relative_to('files')
+                  assert (root/rel).read_bytes()==p.read_bytes(), str(rel)
+          base=Path('package/local/pi5-doh-guard/files')
+          for p in base.rglob('*'):
+              if p.is_file():
+                  rel=p.relative_to(base)
+                  assert (root/rel).read_bytes()==p.read_bytes(), str(rel)
+          for name,rel in [('b4.init','etc/init.d/b4'),('b4-https-start','usr/libexec/b4-https-start'),('b4-https-prepare','usr/libexec/b4-https-prepare')]:
+              assert (root/rel).read_bytes()==(Path('package/local/b4/files')/name).read_bytes(),rel
+          assert "table inet mwan3" in (root/"lib/mwan3/mwan3-skeleton.nft").read_text()
+          print('PASS: assembled RP5 files, DHCP/DNS clock guard and HTTPS B4')
+          ROOTFS_CHECK
+          out=bin/targets/bcm27xx/bcm2712
+          mkdir -p ../firmware
+          cp "$out"/*rpi-5*squashfs-factory.img.gz ../firmware/
+          cp "$out"/*rpi-5*squashfs-sysupgrade.img.gz ../firmware/
+          shopt -s nullglob
+          manifests=("$out"/*rpi-5*.manifest)
+          if [ "${#manifests[@]}" -eq 0 ]; then manifests=("$out"/*.manifest); fi
+          test "${#manifests[@]}" -gt 0
+          cp "${manifests[0]}" ../firmware/packages.manifest
+          for pkg in mwan3 luci-app-mwan3 luci-i18n-mwan3-ru ip-full libnetfilter-conntrack3 ucode-mod-socket kmod-usb-net-rtl8152 kmod-usb-net-asix kmod-usb-net-asix-ax88179; do
+            awk '{print $1}' ../firmware/packages.manifest | grep -Fx "$pkg" >/dev/null || { echo "MWAN3 package missing: $pkg"; exit 1; }
+          done
+          grep -Eq '^mwan3 - 3\.6\.12-r1$' ../firmware/packages.manifest
+          grep -Eq '^luci-app-mwan3 - 26\.999\.3\.6\.12-r1$' ../firmware/packages.manifest
+          printf "mwan3 cdd4fc56f4de9ccf56d40d6dc04a5b6a4e5a0ae6\nluci-app-mwan3 1e8513a69cff32da3dd82c342151cdb4a991c2b7\n" > ../firmware/mwan3-source-commits.txt
+          for pkg in luci-theme-proton2025 ttyd luci-app-ttyd luci-i18n-ttyd-ru openssl-util luci pciutils umbim mbim-utils luci-proto-mbim uqmi qmodem luci-app-qmodem-next kmod-pcie_mhi kmod-usb-net-qmi-wwan kmod-usb-serial-option kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-mbim pi5-doh-guard luci-i18n-base-ru b4 https-dns-proxy luci-app-https-dns-proxy luci-i18n-https-dns-proxy-ru wget-ssl curl kmod-nft-queue kmod-nft-nat kmod-nft-compat kmod-nf-conntrack kmod-nf-conntrack-netlink jq kmod-nft-tproxy kmod-nft-socket kmod-tun kmod-ipt-nat iperf3 luci-i18n-package-manager-ru kmod-rtw89-8852be rtl8852be-firmware wpad-basic-mbedtls iw wireless-regdb kmod-brcmfmac; do
+            awk '{print $1}' ../firmware/packages.manifest | grep -Fx "$pkg" >/dev/null || { echo "Package missing from image: $pkg"; exit 1; }
+          done
+          printf '%s\n' "$(git -C feeds/qmodem rev-parse HEAD)" > ../firmware/qmodem-commit.txt
+          cp .config ../firmware/build.config
+          cp feeds.conf ../firmware/feeds.conf
+          # Collect the actual APKs made in the same build. Do not use official kmods.
+          mkdir -p ../feed
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import hashlib,shutil
+          dest=Path("../feed")
+          def hashfile(p):
+              return hashlib.file_digest(p.open("rb"),"sha256").hexdigest()
+          for p in sorted(Path("bin").rglob("*.apk")):
+              if not p.is_file(): continue
+              q=dest/p.name
+              if q.exists():
+                  assert hashfile(p)==hashfile(q), f"Conflicting APK: {p.name}"
+              else:
+                  shutil.copyfile(p,q)
+          packages=list(dest.glob("*.apk"))
+          modules=list(dest.glob("kmod-*.apk"))
+          assert len(modules)>100, f"Only {len(modules)} kernel modules built"
+          assert all(p.stat().st_size<95*1024**2 for p in packages), "APK exceeds GitHub file limit"
+          assert sum(p.stat().st_size for p in packages)<900*1024**2, "Feed too large for small GitHub repository"
+          print(f"Feed: {len(packages)} APKs, {len(modules)} kernel modules")
+          PYTHON
+          hostapk="$PWD/staging_dir/host/bin/apk"
+          signing_key="$PWD/private-key.pem"
+          test -s private-key.pem
+          test -s public-key.pem
+          cp public-key.pem "../feed/$FEED_TAG.pem"
+          cp public-key.pem "../firmware/$FEED_TAG.pem"
+          printf '%s\n' "$FEED_URL" > ../firmware/repository-url.txt
+          cp ../firmware/repository-url.txt ../feed/
+          printf '%s\n' "$GITHUB_SHA" > ../feed/source-commit.txt
+          # Sign the published index with the key embedded in THIS image.
+          (cd ../feed && "$hostapk" mkndx --allow-untrusted --sign "$signing_key" --output packages.adb *.apk)
+          mkdir -p ../verify-keys
+          cp public-key.pem ../verify-keys/
+          "$hostapk" --keys-dir "$PWD/../verify-keys" verify ../feed/packages.adb
+          "$hostapk" adbdump --format json ../feed/packages.adb > ../feed-index.json
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          pkgs=json.loads(Path("../feed-index.json").read_text())["packages"]
+          kernel=[p["version"] for p in pkgs if p["name"]=="kernel"]
+          installed=[l.split()[-1] for l in Path("../firmware/packages.manifest").read_text().splitlines() if l.startswith("kernel - ")]
+          assert len(kernel)==1 and kernel==installed, (kernel,installed)
+          mismatched=[p["name"] for p in pkgs if p["name"].startswith("kmod-") and "kernel="+kernel[0] not in p.get("depends",[])]
+          assert not mismatched, f"Mismatched kernel ABI: {mismatched}"
+          Path("../firmware/kernel-version.txt").write_text(kernel[0]+"\n")
+          print("Kernel ABI for all modules:",kernel[0])
+          PYTHON
+          # Validate that the firmware is configured for the expected feed.
+          grep -Fl "$FEED_URL" "$(find build_dir -path '*/root-*/etc/apk/repositories.d/distfeeds.list' -print -quit)"
+          find build_dir -path "*/root-*/etc/apk/keys/$FEED_TAG.pem" -print -quit | grep -q .
+          cd ../firmware
+          sha256sum *.img.gz > SHA256SUMS
+      - name: Upload firmware
+        uses: actions/upload-artifact@v6
+        with:
+          name: RPI5-RM520N-GLAP-v2.0.5
+          path: firmware/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Upload signed package repository
+        uses: actions/upload-artifact@v6
+        with:
+          name: pi5-apk-feed
+          path: feed/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download firmware
+        uses: actions/download-artifact@v7
+        with:
+          name: RPI5-RM520N-GLAP-v2.0.5
+          path: firmware
+      - name: Download APK repository
+        uses: actions/download-artifact@v7
+        with:
+          name: pi5-apk-feed
+          path: feed
+      - name: Publish immutable feed and firmware release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FEED_URL="$(cat firmware/repository-url.txt)"
+          FEED_TAG="${FEED_URL%/packages.adb}"
+          FEED_TAG="${FEED_TAG##*/}"
+          [[ "$FEED_TAG" =~ ^pi5-feed-${GITHUB_RUN_ID}-[0-9]+$ ]]
+          test "$FEED_URL" = "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/tags/${FEED_TAG}/packages.adb"
+          test -s "feed/packages.adb"
+          (cd firmware && sha256sum -c SHA256SUMS)
+          # New independent commit; main and all earlier feeds stay unchanged.
+          cd feed
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config pack.threads 2
+          git add -- .
+          git commit -qm "Signed Raspberry Pi 5 package repository $FEED_TAG"
+          remote="https://github.com/${GITHUB_REPOSITORY}.git"
+          if ! git ls-remote --exit-code "$remote" "refs/tags/$FEED_TAG" >/dev/null; then
+            git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo password="$GH_TOKEN"; }; f' push "$remote" "HEAD:refs/tags/$FEED_TAG"
+          fi
+          # Verify public download before releasing firmware that relies on it.
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 5 "$FEED_URL" -o ../published.adb
+          cmp packages.adb ../published.adb
+          sample="$(find . -maxdepth 1 -name 'kmod-rtw89-8852be-*.apk' -printf '%f\n' | head -1)"
+          test -n "$sample"
+          curl -fsSL --retry 5 --retry-all-errors "${FEED_URL%/packages.adb}/$sample" -o ../published.apk
+          cmp "$sample" ../published.apk
+          cd ..
+          if gh release view "$FEED_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+            gh release upload "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --clobber firmware/*
+          else
+            gh release create "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Raspberry Pi 5 RM520N-GLAP v2.0.5 ($FEED_TAG)" --notes "OpenWrt 25.12.6 / Raspberry Pi 5 / RM520N-GLAP (PCIe) / upstream QModem-next, PCIe dashboard (3.4.0_rc3) / B4 v1.90.1. QModem source: https://github.com/FUjr/QModem/tree/cf4185da37e4b4c55d91508b359baaccb0ed8a86. B4 source: https://github.com/DanielLavrushin/b4/tree/v1.90.1. Signed APK feed: $FEED_URL. Source commit: $GITHUB_SHA. Install via LuCI or apk add; kernel changes require sysupgrade." firmware/*
+          fi
+          gh release edit "$FEED_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
